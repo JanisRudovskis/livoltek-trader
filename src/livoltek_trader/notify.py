@@ -8,7 +8,7 @@ docstrings stay English.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Iterable
 from zoneinfo import ZoneInfo
 
@@ -109,6 +109,7 @@ def format_plan_message(
     yesterday: DailyTotals | None = None,
     ev: EvAdvice | None = None,
     nights: list[NightOutlook] | None = None,
+    wattcast: list[tuple[date, float]] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Render a daily plan as (title, body, tags) — minimal slot listing.
 
@@ -208,9 +209,12 @@ def format_plan_message(
                 line += " ⚠ iztukšos mājas bateriju"
             lines.append(line)
 
-    if nights:
+    if nights or wattcast:
         lines.append("")
+    if nights:
         lines.extend(_nights_lines(nights))
+    if wattcast:
+        lines.append(_wattcast_line(wattcast, nights or []))
 
     if yesterday is not None:
         lines.append("")
@@ -263,6 +267,21 @@ def _nights_lines(nights: list[NightOutlook]) -> list[str]:
             verdict += f"; šonakt ir {order.index(tonight) + 1}. vietā"
         lines.append(verdict)
     return lines
+
+
+def _wattcast_line(wattcast: list[tuple[date, float]], nights: list[NightOutlook]) -> str:
+    """Wattcast's cheapest night beside ours, so the two can be compared.
+
+    Values are EUR/MWh in, c/kWh out; tonight's block is from settled prices.
+    """
+    night, eur_mwh = min(wattcast, key=lambda x: x[1])
+    ours = min(nights, key=lambda n: n.eur_per_kwh).night if nights else None
+    label = _night_label(night)
+    if night == wattcast[0][0]:
+        return f"Wattcast: {label} {night:%d.%m} (šonakt) {eur_mwh / 10:.1f}"
+    if night == ours:
+        return f"Wattcast: {label} ~{eur_mwh / 10:.0f} (sakrīt)"
+    return f"Wattcast: {label} {night:%d.%m} ~{eur_mwh / 10:.0f}"
 
 
 def format_error_message(context: str, exc: BaseException) -> tuple[str, str, int]:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -458,3 +458,39 @@ def test_no_nights_section_without_an_outlook():
     for nights in (None, []):
         _, body, _ = format_plan_message(_empty_plan(), nights=nights)
         assert "Naktis" not in body
+
+
+# --- Wattcast side by side ------------------------------------------------------
+
+
+def _wc(values: list[float]):
+    d0 = date(2026, 11, 12)
+    return [(d0 + timedelta(days=i), v) for i, v in enumerate(values)]
+
+
+def test_wattcast_pick_follows_our_verdict_and_says_when_it_agrees():
+    nights = _nights([0.137, 0.15, 0.136, 0.13, 0.17, 0.16, 0.21])
+    wc = _wc([140.0, 150.0, 120.0, 110.0, 170.0, 160.0, 210.0])
+    _, body, _ = format_plan_message(_empty_plan(), nights=nights, wattcast=wc)
+    assert body.endswith("Lētākā: Sv→P; šonakt ir 3. vietā\nWattcast: Sv→P ~11 (sakrīt)")
+
+
+def test_wattcast_pick_that_differs_names_its_night_and_date():
+    nights = _nights([0.137, 0.15, 0.136, 0.13, 0.17, 0.16, 0.21])
+    wc = _wc([140.0, 150.0, 90.0, 110.0, 170.0, 160.0, 210.0])
+    _, body, _ = format_plan_message(_empty_plan(), nights=nights, wattcast=wc)
+    assert body.endswith("Wattcast: S→Sv 14.11 ~9")
+
+
+def test_wattcast_says_when_tonight_is_its_cheapest():
+    nights = _nights([0.137, 0.15, 0.136, 0.13, 0.17, 0.16, 0.21])
+    wc = _wc([50.0, 150.0, 90.0, 110.0, 170.0, 160.0, 210.0])
+    _, body, _ = format_plan_message(_empty_plan(), nights=nights, wattcast=wc)
+    assert body.endswith("Wattcast: C→Pk 12.11 (šonakt) 5.0")
+
+
+def test_no_wattcast_line_without_its_forecast():
+    nights = _nights([0.137, 0.15, 0.136, 0.13, 0.17, 0.16, 0.21])
+    for wc in (None, []):
+        _, body, _ = format_plan_message(_empty_plan(), nights=nights, wattcast=wc)
+        assert "Wattcast" not in body

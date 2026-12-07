@@ -31,6 +31,7 @@ from livoltek_trader.config import Settings, get_settings
 from livoltek_trader.elering import ElerinAPIError, fetch_day_ahead
 from livoltek_trader.ev import advise_ev
 from livoltek_trader.nights import NightOutlook, forecast_nights
+from livoltek_trader.wattcast import forecast_wattcast_nights
 from livoltek_trader.livoltek import LivoltekClient, with_retries
 from livoltek_trader.notify import (
     NtfyClient,
@@ -272,6 +273,24 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             cheapest_known=cheapest.known,
         )
 
+    # Wattcast's ranking beside ours, so the two can be scored against each
+    # other (see wattcast.py). Advisory too: a failure only drops its line.
+    wattcast: list = []
+    try:
+        wattcast = await forecast_wattcast_nights(
+            target_date - timedelta(days=1), settings=settings
+        )
+    except Exception as exc:  # noqa: BLE001 — third-party extra, keep the run
+        log.warning("main.wattcast_failed", error=str(exc), error_type=type(exc).__name__)
+    if wattcast:
+        log.info(
+            "main.wattcast_ready",
+            cheapest=min(wattcast, key=lambda x: x[1])[0].isoformat(),
+            ours=min(nights, key=lambda n: n.eur_per_kwh).night.isoformat() if nights else None,
+            wattcast={n.isoformat(): round(v, 1) for n, v in wattcast},
+            model={n.night.isoformat(): round(n.eur_per_kwh * 1000, 1) for n in nights},
+        )
+
     title, body, tags = format_plan_message(
         plan,
         pv_forecast=pv,
@@ -280,6 +299,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         yesterday=latest,
         ev=ev,
         nights=nights,
+        wattcast=wattcast,
     )
     if not args.execute:
         title = f"[DRY-RUN] {title}"

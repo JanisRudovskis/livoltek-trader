@@ -160,6 +160,11 @@ class Settings(BaseSettings):
     reads its weather from here so that live features match the training
     data exactly (see `nights.py`)."""
 
+    wattcast_base_url: str = Field(default="https://wattcast.eu/v1")
+    wattcast_timeout_s: float = Field(default=15.0)
+    """Wattcast's public forecast, ranked beside our own nights outlook so the
+    two can be scored against each other (see `wattcast.py`)."""
+
     ev_charge_hours: int = Field(default=3, ge=0, le=12)
     """Length of the EV charging window the nightly message recommends.
 

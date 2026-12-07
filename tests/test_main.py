@@ -115,6 +115,19 @@ def no_real_nights(monkeypatch) -> list:
 
 
 @pytest.fixture(autouse=True)
+def no_real_wattcast(monkeypatch) -> list:
+    """Wattcast is a public web API; unit tests stay offline."""
+    calls: list = []
+
+    async def fake(d0, *, settings):
+        calls.append(d0)
+        return []
+
+    monkeypatch.setattr(main_mod, "forecast_wattcast_nights", fake)
+    return calls
+
+
+@pytest.fixture(autouse=True)
 def no_real_portal(monkeypatch) -> _StubPortal:
     """Applied to every test in this module: never touch the real portal."""
     stub = _StubPortal()
@@ -524,3 +537,63 @@ async def test_a_failed_nights_outlook_does_not_cost_the_run(
         assert await main_mod._run(args, settings) == 0
     assert stub_ntfy.sent and "Naktis" not in stub_ntfy.sent[0][1]
     assert any(e["event"] == "main.nights_forecast_failed" for e in logs)
+
+
+# --- Wattcast side by side ------------------------------------------------------
+
+
+async def test_message_carries_wattcasts_pick_and_both_picks_are_logged(
+    monkeypatch, args, settings, stub_ntfy
+):
+    import structlog
+
+    from livoltek_trader.nights import NightOutlook
+
+    d0 = date(2026, 12, 14)
+    seen = []
+
+    async def nights(d0, *, settings):
+        return [
+            NightOutlook(d0, 0.05, block_start=datetime(2026, 12, 15, 1, tzinfo=UTC)),
+            NightOutlook(d0 + timedelta(days=1), 0.09, 0.07, 0.12),
+        ]
+
+    async def wattcast(day, *, settings):
+        seen.append(day)
+        return [(day, 80.0), (day + timedelta(days=1), 60.0)]
+
+    async def prices(*_a, **_kw):
+        return _periods()
+
+    monkeypatch.setattr(main_mod, "fetch_pv_forecast", _pv_ok())
+    monkeypatch.setattr(main_mod, "fetch_day_ahead", prices)
+    monkeypatch.setattr(main_mod, "forecast_nights", nights)
+    monkeypatch.setattr(main_mod, "forecast_wattcast_nights", wattcast)
+
+    with structlog.testing.capture_logs() as logs:
+        assert await main_mod._run(args, settings) == 0
+    assert seen == [d0]
+    assert "Wattcast: O→T 15.12 ~6" in stub_ntfy.sent[0][1]
+    ready = next(e for e in logs if e["event"] == "main.wattcast_ready")
+    assert ready["cheapest"] == "2026-12-15" and ready["ours"] == "2026-12-14"
+    assert ready["wattcast"] == {"2026-12-14": 80.0, "2026-12-15": 60.0}
+    assert ready["model"] == {"2026-12-14": 50.0, "2026-12-15": 90.0}
+
+
+async def test_a_failed_wattcast_does_not_cost_the_run(monkeypatch, args, settings, stub_ntfy):
+    import structlog
+
+    async def boom(d0, *, settings):
+        raise RuntimeError("wattcast down")
+
+    async def prices(*_a, **_kw):
+        return _periods()
+
+    monkeypatch.setattr(main_mod, "fetch_pv_forecast", _pv_ok())
+    monkeypatch.setattr(main_mod, "fetch_day_ahead", prices)
+    monkeypatch.setattr(main_mod, "forecast_wattcast_nights", boom)
+
+    with structlog.testing.capture_logs() as logs:
+        assert await main_mod._run(args, settings) == 0
+    assert stub_ntfy.sent and "Wattcast" not in stub_ntfy.sent[0][1]
+    assert any(e["event"] == "main.wattcast_failed" for e in logs)
