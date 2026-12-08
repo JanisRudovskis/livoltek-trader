@@ -156,6 +156,7 @@ def _derive_drain_window(
     price_by_hour: dict[datetime, float],
     charge: TradingWindow,
     drain_hours: int,
+    start: datetime | None = None,
 ) -> TradingWindow | None:
     """The hours the battery actually feeds the house after a charge ends.
 
@@ -169,9 +170,13 @@ def _derive_drain_window(
     `charge.end`. Valuing the full cycle output against a partial window would
     overstate the cycle badly, since the battery cannot deliver 9 kWh into one
     or two hours.
+
+    `start`, when later than `charge.end`, is where a hold ends: the Charge
+    slot is extended to keep the battery full until then.
     """
     prices: list[float] = []
-    h = charge.end
+    h = start or charge.end
+    begin = h
     for _ in range(drain_hours):
         price = price_by_hour.get(h)
         if price is None:
@@ -179,10 +184,51 @@ def _derive_drain_window(
         prices.append(price)
         h += timedelta(hours=1)
     return TradingWindow(
-        start=charge.end,
+        start=begin,
         end=h,
         avg_eur_per_kwh=sum(prices) / len(prices),
     )
+
+
+def _best_cycle_for_charge(
+    price_by_hour: dict[datetime, float],
+    charge: TradingWindow,
+    settings: Settings,
+    displaceable_kwh: float | None,
+) -> CyclePair | None:
+    """The charge valued against its best drain, holding the battery if that pays.
+
+    Without a hold the battery drains the moment the Charge slot ends, so a
+    night charge feeds cheap pre-dawn hours. On 2026-12-09 that made the
+    planner charge at 05-07 (~14 c) rather than 00-05 (~13 c), and the
+    battery was empty again long before the 29 c evening peak. Holding — the
+    Charge slot extended past the charge, which keeps a full battery full
+    while the house runs from the grid — lets the drain start at the dearest
+    `battery_drain_hours` run of the day instead.
+
+    A hold is kept only when it beats draining straight away by at least
+    `min_hold_gain_eur`; a cent is not worth parking the battery for hours.
+    """
+    drain = _derive_drain_window(price_by_hour, charge, settings.battery_drain_hours)
+    if drain is None:
+        return None
+    best = _build_cycle(charge, drain, settings, displaceable_kwh)
+    no_hold_net = best.net_profit_eur
+    start = charge.end + timedelta(hours=1)
+    while True:
+        later = _derive_drain_window(
+            price_by_hour, charge, settings.battery_drain_hours, start=start
+        )
+        if later is None:
+            break
+        cycle = _build_cycle(charge, later, settings, displaceable_kwh)
+        if (
+            cycle.net_profit_eur > best.net_profit_eur
+            and cycle.net_profit_eur - no_hold_net >= settings.min_hold_gain_eur
+        ):
+            best = cycle.model_copy(update={"hold_until": start})
+        start += timedelta(hours=1)
+    return best
 
 
 def _build_cycle(
@@ -438,12 +484,11 @@ def plan_day(
 
             candidates: list[CyclePair] = []
             for charge in blocks:
-                drain = _derive_drain_window(
-                    price_by_hour, charge, settings.battery_drain_hours
+                cycle = _best_cycle_for_charge(
+                    price_by_hour, charge, settings, displaceable_kwh
                 )
-                if drain is None:
+                if cycle is None:
                     continue  # no full drain window — see _derive_drain_window
-                cycle = _build_cycle(charge, drain, settings, displaceable_kwh)
                 if cycle.net_profit_eur < threshold:
                     continue
                 candidates.append(cycle)
@@ -453,8 +498,15 @@ def plan_day(
                     f"no cycle nets at least {threshold:.2f} EUR"
                 )
             else:
+                # Equal profit: prefer the shorter hold. Charging later and
+                # draining straight away earns the same as charging earlier
+                # and parking the battery, and leaves the hours free.
                 candidates.sort(
-                    key=lambda c: (-c.net_profit_eur, c.charge.start)
+                    key=lambda c: (
+                        -round(c.net_profit_eur, 6),
+                        (c.hold_until or c.charge.end) - c.charge.end,
+                        c.charge.start,
+                    )
                 )
 
                 # Cap chosen cycles at 5 if a sunny-day Discharge slot might be

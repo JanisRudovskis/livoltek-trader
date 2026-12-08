@@ -167,13 +167,11 @@ def test_plan_day_skips_when_no_cycle_meets_threshold(settings):
     assert plan.total_net_profit_eur == 0.0
 
 
-def test_plan_day_derives_discharge_from_charge_not_from_dearest_block(settings):
-    """The dearest block of the day is NOT the discharge window.
-
-    Previously the planner paired the cheapest charge with the dearest block
-    anywhere later in the day (here 18-20 at 0.80) and booked the full spread.
-    The battery cannot hold its charge that long, so the discharge window is
-    now derived: the hours immediately following the charge.
+def test_plan_day_drain_starts_where_the_hold_ends(settings):
+    """The drain is a contiguous run of `battery_drain_hours`, never a cherry-
+    picked peak: here the battery is held full after the 02-04 charge and
+    drains 13-20, a 7 h run that contains the 18-20 peak, valued at the mean
+    of all seven hours rather than at the 0.80 peak alone.
     """
     settings = settings.model_copy(update={"max_cycles_per_day": 1})
     prices = [0.50] * 24
@@ -188,11 +186,10 @@ def test_plan_day_derives_discharge_from_charge_not_from_dearest_block(settings)
     assert cycle.charge.start == _hour(9, 2)
     assert cycle.charge.end == _hour(9, 4)
     assert cycle.charge.avg_eur_per_kwh == pytest.approx(0.05)
-    # Derived: starts where the charge ends, runs battery_drain_hours, and is
-    # valued at 0.50 — the actual price of those hours, not the 0.80 peak.
-    assert cycle.discharge.start == _hour(9, 4)
-    assert cycle.discharge.end == _hour(9, 11)
-    assert cycle.discharge.avg_eur_per_kwh == pytest.approx(0.50)
+    assert cycle.hold_until == _hour(9, 13)
+    assert cycle.discharge.start == _hour(9, 13)
+    assert cycle.discharge.end == _hour(9, 20)
+    assert cycle.discharge.avg_eur_per_kwh == pytest.approx((5 * 0.50 + 2 * 0.80) / 7)
 
 
 def test_plan_day_finds_two_cycles_when_profitable(settings):
@@ -228,10 +225,9 @@ def test_plan_day_respects_max_cycles_zero(settings):
     assert plan.cycles == []
 
 
-def test_plan_day_discharge_always_begins_where_charge_ends(settings):
-    # Cheap at midday, expensive at evening. Temporal order is now structural:
-    # the drain window starts at charge.end by construction, so it can never
-    # precede the charge.
+def test_plan_day_discharge_begins_at_charge_end_or_hold_end(settings):
+    # Cheap at midday, expensive at evening. The drain starts where the
+    # charge (or its hold) ends, so it can never precede the charge.
     settings = settings.model_copy(update={"max_cycles_per_day": 1})
     prices = [0.30] * 24
     prices[12:14] = [0.05, 0.05]
@@ -241,9 +237,9 @@ def test_plan_day_discharge_always_begins_where_charge_ends(settings):
     assert len(plan.cycles) == 1
     cycle = plan.cycles[0]
     assert cycle.charge.start.hour == 12
-    assert cycle.charge.start < cycle.discharge.start
-    assert cycle.discharge.start == cycle.charge.end
-    assert cycle.discharge.end == cycle.charge.end + timedelta(hours=7)
+    assert cycle.charge.end <= cycle.discharge.start
+    assert cycle.discharge.start == (cycle.hold_until or cycle.charge.end)
+    assert cycle.discharge.end == cycle.discharge.start + timedelta(hours=7)
 
 
 def test_plan_day_subtracts_wear_when_below_breakeven(settings):
@@ -516,13 +512,9 @@ def test_plan_day_cap_binds_below_the_structural_limit(settings):
     assert len(plan.cycles) == 1
 
 
-def test_plan_day_greedy_prefers_higher_net_over_cheaper_charge(settings):
-    """When footprints collide, the highest net wins — not the cheapest charge.
-
-    00-02 is the cheapest block of the day, but its drain window catches only
-    two of the expensive hours. 02-04 costs more to charge yet drains entirely
-    across the dear run, so it nets more and displaces 00-02.
-    """
+def test_plan_day_charges_cheapest_and_holds_rather_than_charging_dearer(settings):
+    """00-02 is the cheapest block; holding it two hours lets it drain across
+    the whole dear run, which beats charging at 02-04 for a cent more."""
     generous = settings.model_copy(update={"max_cycles_per_day": 6})
     prices = [0.05, 0.05, 0.06, 0.06] + [0.60] * 7 + [0.20] * 13
     assert len(prices) == 24
@@ -530,7 +522,8 @@ def test_plan_day_greedy_prefers_higher_net_over_cheaper_charge(settings):
     plan = plan_day(hourly, date(2026, 5, 9), generous)
 
     assert len(plan.cycles) == 1
-    assert plan.cycles[0].charge.start == _hour(9, 2)
+    assert plan.cycles[0].charge.start == _hour(9, 0)
+    assert plan.cycles[0].hold_until == _hour(9, 4)
 
 
 # --- Stop slot (block-and-export) -----------------------------------------
@@ -808,8 +801,11 @@ def test_plan_day_golden_reference_day(measured):
     cycle = plan.cycles[0]
     assert cycle.charge.start == _hour(9, 4)
     assert cycle.charge.end == _hour(9, 6)
-    assert cycle.net_profit_eur == pytest.approx(0.7163837714, abs=1e-6)
-    assert plan.total_net_profit_eur == pytest.approx(0.7163837714, abs=1e-6)
+    # Held through the 0.22 morning into a 14-21 drain over the 0.26 evening:
+    # 0.716 EUR draining straight away, 1.110 EUR held.
+    assert cycle.hold_until == _hour(9, 14)
+    assert cycle.net_profit_eur == pytest.approx(1.1098765, abs=1e-6)
+    assert plan.total_net_profit_eur == pytest.approx(1.1098765, abs=1e-6)
 
 
 def test_plan_day_drain_assumption_changes_valuation(measured):
@@ -822,25 +818,24 @@ def test_plan_day_drain_assumption_changes_valuation(measured):
     short = measured.model_copy(update={"battery_drain_hours": 4})
     plan = plan_day(hourly, date(2026, 5, 9), short)
 
-    # A 4 h window also lets a SECOND cycle fit (6 h footprint instead of 9),
-    # so the shorter assumption both over-values each cycle and books more of
-    # them — the two errors compound.
-    assert [c.charge.start for c in plan.cycles] == [_hour(9, 4), _hour(9, 14)]
-    assert plan.total_net_profit_eur == pytest.approx(1.3972462, abs=1e-6)
+    # The shorter window lands entirely on the 0.26 evening and is valued at
+    # it, though the battery really keeps draining into the 0.10 night.
+    assert [c.charge.start for c in plan.cycles] == [_hour(9, 4)]
+    assert plan.total_net_profit_eur == pytest.approx(1.5414492, abs=1e-6)
 
     long_plan = plan_day(hourly, date(2026, 5, 9), measured)
     assert len(long_plan.cycles) == 1
     assert long_plan.total_net_profit_eur < plan.total_net_profit_eur
 
 
-def test_derived_drain_window_is_the_hours_following_the_charge(measured):
+def test_derived_drain_window_is_the_hours_following_the_hold(measured):
     hourly = _hourly_series(9, _reference_day_prices())
     cycle = plan_day(hourly, date(2026, 5, 9), measured).cycles[0]
 
-    assert cycle.discharge.start == cycle.charge.end
-    assert cycle.discharge.end == cycle.charge.end + timedelta(hours=7)
-    # Mean of hours 06..12 inclusive.
-    assert cycle.discharge.avg_eur_per_kwh == pytest.approx(1.17 / 7)
+    assert cycle.discharge.start == cycle.hold_until
+    assert cycle.discharge.end == cycle.discharge.start + timedelta(hours=7)
+    # Mean of hours 14..20 inclusive.
+    assert cycle.discharge.avg_eur_per_kwh == pytest.approx(1.48 / 7)
 
 
 def test_plan_day_drops_charge_block_without_a_full_drain_window(measured):
@@ -903,23 +898,22 @@ def test_plan_day_allows_footprints_touching_at_the_boundary(measured):
     assert plan.cycles[1].discharge.end == _hour(9, 18)
 
 
-def test_plan_day_prefers_block_adjacent_to_peak_over_globally_cheapest(measured):
-    """The cheapest hours of the day lose if the battery empties before the peak."""
+def test_plan_day_charges_cheapest_and_holds_until_the_peak(measured):
+    """The cheapest hours win once the battery can be held until the peak.
+
+    Before holds existed, 00-02 drained into 0.11 hours and lost to an 18-20
+    charge at 0.11; now it is held full and drains across the 0.40 run.
+    """
     prices = [0.01] * 4 + [0.11] * 16 + [0.40] * 4
     assert len(prices) == 24
     hourly = _hourly_series(9, prices)
     short = measured.model_copy(update={"battery_drain_hours": 4})
     plan = plan_day(hourly, date(2026, 5, 9), short)
 
-    # 18-20 charges at 0.11 and drains across the 0.40 run. The 0.01 hours are
-    # eleven times cheaper, yet their drain window never sees an expensive hour,
-    # so the peak-adjacent block must be the most valuable cycle of the day.
     best = max(plan.cycles, key=lambda c: c.net_profit_eur)
-    assert best.charge.start == _hour(9, 18)
-    cheapest_charge = min(plan.cycles, key=lambda c: c.charge.avg_eur_per_kwh)
-    assert cheapest_charge.net_profit_eur < best.net_profit_eur, (
-        "cheapness must not outrank proximity to the expensive hours"
-    )
+    assert best.charge.avg_eur_per_kwh == pytest.approx(0.01)
+    assert best.hold_until == _hour(9, 20)
+    assert best.discharge.avg_eur_per_kwh == pytest.approx(0.40)
 
 
 def test_plan_day_charges_buy_margin_on_round_trip_losses(measured):
@@ -997,3 +991,48 @@ def test_daily_plan_is_empty_property():
         stop_window=window,
     )
     assert not stop_only.is_empty
+
+
+# --- Hold: charge in the cheap hours, keep the battery full for the peak -----
+
+
+def test_charge_in_cheapest_hours_and_hold_until_the_dear_drain(settings):
+    """2026-12-09 shape: cheap night, flat dear day, evening peak.
+
+    The planner used to charge 05-07 at a higher price because the battery
+    drains the moment a Charge slot ends, so an earlier charge would have
+    leaked into cheap morning hours. Holding the battery full (the Charge
+    slot extended) removes that constraint: charge at the cheapest hours and
+    let the drain cover the dearest 7-hour run, peak included.
+    """
+    settings = settings.model_copy(update={"max_cycles_per_day": 1})
+    prices = (
+        [0.13] * 5 + [0.15, 0.19] + [0.25] * 11 + [0.295, 0.295, 0.27, 0.19, 0.15, 0.15]
+    )
+    plan = plan_day(_hourly_series(9, prices), date(2026, 5, 9), settings)
+    assert len(plan.cycles) == 1
+    c = plan.cycles[0]
+    assert c.charge.avg_eur_per_kwh == pytest.approx(0.13)
+    assert c.discharge.start == _hour(9, 14)
+    assert c.discharge.end == _hour(9, 21)
+    assert c.hold_until == c.discharge.start
+
+
+def test_no_hold_when_waiting_buys_nothing(settings):
+    settings = settings.model_copy(update={"max_cycles_per_day": 1})
+    prices = [0.50] * 24
+    prices[2:4] = [0.05, 0.05]
+    plan = plan_day(_hourly_series(9, prices), date(2026, 5, 9), settings)
+    c = plan.cycles[0]
+    assert c.hold_until is None
+    assert c.discharge.start == c.charge.end
+
+
+def test_hold_is_skipped_for_a_trivial_gain(settings):
+    """A cent's improvement is not worth holding the battery idle for hours."""
+    settings = settings.model_copy(update={"max_cycles_per_day": 1})
+    prices = [0.50] * 24
+    prices[2:4] = [0.05, 0.05]
+    prices[20] = 0.501  # 5 kWh x 0.001/7 — far below the hold threshold
+    plan = plan_day(_hourly_series(9, prices), date(2026, 5, 9), settings)
+    assert plan.cycles[0].hold_until is None

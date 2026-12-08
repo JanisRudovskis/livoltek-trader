@@ -176,7 +176,7 @@ def format_plan_message(
                 lines.append(
                     f"{_fmt_local(c.charge.start)}-{_fmt_local(c.hold_until)} "
                     f"Charge 100% (pilna no {_fmt_local(c.charge.end)}, "
-                    f"tur pilnu EV dēļ)"
+                    f"baro māju no {_fmt_local(c.discharge.start)})"
                 )
             else:
                 lines.append(

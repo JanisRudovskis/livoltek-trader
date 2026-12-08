@@ -96,6 +96,9 @@ class Settings(BaseSettings):
     effective strictness now that the valuation is honest, but that trade is
     only worth making once the drain window has been measured.
     """
+    min_hold_gain_eur: float = Field(default=0.05, ge=0.0)
+    """Least extra profit for which a charged battery is held full (Charge
+    slot extended) until dearer hours instead of draining straight away."""
     buy_margin_eur_per_kwh: float = Field(default=0.05, ge=0.0)
     """Supplier margin added to spot on every imported kWh.
 

@@ -494,3 +494,11 @@ def test_no_wattcast_line_without_its_forecast():
     for wc in (None, []):
         _, body, _ = format_plan_message(_empty_plan(), nights=nights, wattcast=wc)
         assert "Wattcast" not in body
+
+
+def test_held_charge_says_when_the_battery_feeds_the_house():
+    advice = _ev_advice(hold=True, drains_day=False)
+    _, body, _ = format_plan_message(advice.plan)
+    # Full at 13:00, held until 14:00; the drain window is 14:00-16:00 Riga.
+    assert "11:00-14:00 Charge 100% (pilna no 13:00, baro māju no 14:00)" in body
+    assert "EV dēļ" not in body

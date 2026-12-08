@@ -148,10 +148,13 @@ def test_hold_is_skipped_when_the_later_drain_cannot_be_valued(settings):
     assert best.drains_battery is True
 
 
-def test_ev_window_before_the_house_charge_needs_no_hold(settings):
+def test_ev_window_before_the_battery_is_full_needs_no_hold(settings):
+    """The house charges 01-03 and is already held until 14:00, so the car
+    (00-03) never meets a full battery in Self-use."""
     prices = [0.03] * 3 + [0.07] * 9 + [0.04, 0.04] + [0.30] * 10
     plan, hourly = _scenario(settings, prices)
-    assert [(c.charge.start.hour, c.charge.end.hour) for c in plan.cycles] == [(12, 14)]
+    assert [(c.charge.start.hour, c.charge.end.hour) for c in plan.cycles] == [(1, 3)]
+    assert plan.cycles[0].hold_until == _at(FRI, 14)
     advice = advise_ev(plan, hourly, settings)
     assert advice.options[advice.best].window.start == _at(FRI, 0)
     assert advice.plan.cycles == plan.cycles
@@ -171,10 +174,11 @@ def _windows(plan):
 
 
 def test_battery_is_idled_across_a_night_ev_window(settings):
+    """EV 00-03; the house Charge slot owns 01-03, so Stop covers only 00-01."""
     prices = [0.03] * 3 + [0.07] * 9 + [0.04, 0.04] + [0.30] * 10
     plan, hourly = _scenario(settings, prices)
     advice = advise_ev(plan, hourly, settings)
-    assert _windows(advice.plan) == [(_at(FRI, 0), _at(FRI, 3))]
+    assert _windows(advice.plan) == [(_at(FRI, 0), _at(FRI, 1))]
 
 
 def test_idle_window_is_split_at_midnight(settings):
@@ -210,7 +214,7 @@ def test_stop_never_overlaps_a_house_charge_slot(settings):
     charge = plan.cycles[0].charge
     advice = advise_ev(plan, hourly, settings)
     best = advice.options[advice.best].window
-    assert best.start < charge.start < best.end  # the scenario does overlap
+    assert best.start <= charge.start < best.end  # the scenario does overlap
     for s, e in _windows(advice.plan):
         assert e <= charge.start or s >= (advice.plan.cycles[0].hold_until or charge.end)
 
@@ -230,3 +234,19 @@ def test_cheapest_block_sorts_and_dedupes_its_input():
     scrambled = [h[0], h[5], h[2], h[1], h[3], h[4], h[2]]
     block = cheapest_block(scrambled, 3, _at(FRI, 0), _at(FRI, 6))
     assert block.avg_eur_per_kwh == pytest.approx((0.01 + 0.50 + 0.01) / 3)
+
+
+def test_ev_hold_never_shortens_the_planners_own_hold(settings):
+    """House charges 00-02 and the planner already holds it until 14:00. A
+    car at 02-05 meets no full battery in Self-use, so the EV logic must not
+    re-hold the cycle to 05:00 and drain it into cheaper morning hours."""
+    from livoltek_trader.ev import _hold
+    from livoltek_trader.strategy import TradingWindow
+
+    prices = [0.01, 0.01] + [0.02] * 3 + [0.10] * 9 + [0.30] * 10
+    plan, hourly = _scenario(settings, prices)
+    assert plan.cycles[0].hold_until == _at(FRI, 14)
+    car = TradingWindow(start=_at(FRI, 2), end=_at(FRI, 5), avg_eur_per_kwh=0.02)
+    price = {h.start: h.eur_per_kwh for h in hourly}
+    held = _hold(plan, car, price, settings, None)
+    assert held.cycles[0].hold_until == _at(FRI, 14)

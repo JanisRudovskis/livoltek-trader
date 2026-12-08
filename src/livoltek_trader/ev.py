@@ -108,7 +108,7 @@ def _hold(
     cycles = list(plan.cycles)
     changed = False
     for i, c in enumerate(cycles):
-        exposed_from = max(ev.start, c.charge.end)
+        exposed_from = max(ev.start, c.hold_until or c.charge.end)
         if not exposed_from < min(ev.end, c.discharge.end):
             continue  # the car does not charge while this battery is full
         held = TradingWindow(
